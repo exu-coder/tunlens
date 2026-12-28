@@ -32,7 +32,19 @@ object NativeBridge {
 
     external fun stopSocks()
 
-    /** Takes ownership of a VpnService tun fd for the lifetime of the call. */
+    /**
+     * Root-mode capture: listen on 127.0.0.1:[port] for TCP redirected by
+     * iptables REDIRECT, recover each real destination via SO_ORIGINAL_DST,
+     * dial it, and stream JSON events to the listener.
+     */
+    external fun startTransparent(port: Int): Boolean
+
+    external fun stopTransparent()
+
+    /** Optional UDP:53 DNS listener using IP_ORIGDSTADDR (shares stopTransparent). */
+    external fun startTransparentDns(port: Int): Boolean
+
+    /** Legacy VpnService tun fd path, kept as a build-time fallback. */
     external fun startTun(fd: Int): Boolean
 
     external fun stopTun()

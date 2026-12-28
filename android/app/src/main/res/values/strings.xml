@@ -3,4 +3,6 @@
     <string name="app_name">tunlens</string>
     <string name="capture_channel">Traffic capture</string>
     <string name="capture_notification">Observing selected apps</string>
+    <string name="overlay_channel">Traffic overlay</string>
+    <string name="overlay_active">Floating event list active</string>
 </resources>

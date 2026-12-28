@@ -5,17 +5,14 @@
 //! one choke point keeps the dissection honest: what we record is exactly the
 //! byte stream the app asked the network to carry.
 
-use crate::events::Direction;
-use crate::flow::{Flow, FlowKey};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const CHUNK: usize = 16 * 1024;
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -89,56 +86,8 @@ fn handle(mut stream: TcpStream, peer: SocketAddr, shutdown: Arc<AtomicBool>) ->
     upstream.set_nodelay(true)?;
 
     let remote = upstream.peer_addr().unwrap_or(target);
-    let key = FlowKey::new(peer, remote);
-    let flow = Arc::new(Mutex::new(Flow::new(key)));
     eprintln!("[socks5] {} -> {}", peer, target);
-
-    let flow_client = flow.clone();
-    let flow_server = flow.clone();
-    let shutdown_client = shutdown.clone();
-
-    let up_write = upstream.try_clone()?;
-    let down_read = upstream;
-    let client_read = stream.try_clone()?;
-    let client_write = stream;
-
-    let a = thread::spawn(move || {
-        pump(client_read, up_write, Direction::Client, flow_client, shutdown_client)
-    });
-    let b = thread::spawn(move || {
-        pump(down_read, client_write, Direction::Server, flow_server, shutdown)
-    });
-
-    let _ = a.join();
-    let _ = b.join();
-    Ok(())
-}
-
-fn pump(
-    mut from: TcpStream,
-    mut to: TcpStream,
-    direction: Direction,
-    flow: Arc<Mutex<Flow>>,
-    shutdown: Arc<AtomicBool>,
-) -> io::Result<()> {
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-        let n = match from.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        flow.lock().unwrap().on_chunk(direction, &buf[..n]);
-        if let Err(err) = to.write_all(&buf[..n]) {
-            return Err(err);
-        }
-    }
-    let _ = to.shutdown(Shutdown::Write);
-    Ok(())
+    crate::relay::relay(stream, upstream, peer, remote, shutdown)
 }
 
 /// Reads the greeting and CONNECT request, returning the dial target.
@@ -218,7 +167,7 @@ fn bad(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{set_sink, FlowEvent};
+    use crate::events::{set_sink, Direction, FlowEvent};
     use std::sync::mpsc;
 
     #[test]

@@ -3,7 +3,7 @@ name = "tunlens"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Read-only packet observer for apps you own: VpnService tun -> SOCKS5 -> protocol dissection"
+description = "Read-only traffic observer for apps you own: root iptables REDIRECT / transparent listener -> protocol dissection"
 license = "MIT"
 
 [lib]

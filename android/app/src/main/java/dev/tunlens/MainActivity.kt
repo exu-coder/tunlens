@@ -2,12 +2,14 @@ package dev.tunlens
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.net.VpnService
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.ViewGroup
@@ -21,41 +23,67 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Minimal control panel: pick the apps to observe, start/stop, watch the event
- * log. No layout XML on purpose — the UI is small enough to read inline, and it
- * keeps the scaffold free of resource wiring.
+ * Control panel for root-mode capture: verify root/iptables, pick packages
+ * (and their UIDs), start/stop the foreground service, toggle the overlay, and
+ * watch the event log. No layout XML on purpose.
  */
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var startButton: Button
+    private lateinit var dnsButton: Button
+    private lateinit var bootButton: Button
     private lateinit var logView: TextView
     private val logLines = ArrayDeque<String>()
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
-
-    private val prefs by lazy { getSharedPreferences("tunlens", MODE_PRIVATE) }
+    private var rootReady = false
+    private var environmentChecked = false
+    private var environmentError: String? = null
+    private var rootDialog: AlertDialog? = null
+    private val statusHandler = Handler(Looper.getMainLooper())
 
     private val onEvent: (CaptureEvent) -> Unit = { event ->
-        val line = "${clock.format(Date(event.tsMs))}  ${event.line()}"
-        logLines.addLast(line)
-        while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
-        logView.text = logLines.joinToString("\n")
+        appendLog(event)
+    }
+
+    private val statusTick = object : Runnable {
+        override fun run() {
+            refreshStatus()
+            statusHandler.postDelayed(this, 1000L)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
         CaptureBus.register(onEvent)
+        CaptureBus.recent(MAX_LOG_LINES).forEach { appendLog(it) }
         refreshStatus()
+        ensureEnvironment()
     }
 
     override fun onResume() {
         super.onResume()
+        // If the process was killed while capture was active, the watchdog
+        // normally restarts it; nudge it when the user comes back to the app.
+        if (Prefs.isCaptureActive(this) && !CaptureState.running) {
+            Watchdog.ensureRunning(this)
+        }
         refreshStatus()
+        statusHandler.removeCallbacks(statusTick)
+        statusHandler.postDelayed(statusTick, 1000L)
+    }
+
+    override fun onPause() {
+        statusHandler.removeCallbacks(statusTick)
+        super.onPause()
     }
 
     override fun onDestroy() {
+        statusHandler.removeCallbacksAndMessages(null)
         CaptureBus.unregister(onEvent)
+        rootDialog?.dismiss()
+        rootDialog = null
         super.onDestroy()
     }
 
@@ -75,8 +103,8 @@ class MainActivity : Activity() {
         }
 
         val blurb = TextView(this).apply {
-            text = "Read-only view of traffic from apps you choose. " +
-                "Nothing is modified, blocked or re-sent."
+            text = "Read-only root-mode view of traffic from apps you choose. " +
+                "iptables REDIRECT feeds a transparent listener; nothing is modified, blocked or re-sent."
             textSize = 13f
             setPadding(0, 0, 0, dp(14))
         }
@@ -86,25 +114,25 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(12))
         }
 
-        val choose = Button(this).apply {
-            text = "Choose apps"
-            setOnClickListener { pickApps() }
-        }
-        startButton = Button(this).apply {
-            text = "Start capture"
-            setOnClickListener { toggleCapture() }
-        }
-        val overlay = Button(this).apply {
-            text = "Overlay"
-            setOnClickListener { toggleOverlay() }
+        fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+            text = label
+            setOnClickListener { onClick() }
         }
 
-        val buttons = LinearLayout(this).apply {
+        val choose = button("Choose apps") { pickApps() }
+        startButton = button("Start capture") { toggleCapture() }
+        val overlay = button("Overlay") { toggleOverlay() }
+        dnsButton = button("DNS: off") { toggleDns() }
+        val battery = button("Battery") { requestBatteryExemption(manual = true) }
+        val oem = button("OEM autostart") { openOemAutostart() }
+        bootButton = button("Boot: off") { toggleBoot() }
+
+        fun row(vararg views: Button) = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(choose, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(startButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(overlay, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            views.forEach {
+                addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
         }
 
         logView = TextView(this).apply {
@@ -122,68 +150,168 @@ class MainActivity : Activity() {
         root.addView(title)
         root.addView(blurb)
         root.addView(status)
-        root.addView(buttons)
+        root.addView(row(choose, startButton, overlay))
+        root.addView(row(dnsButton, battery, oem))
+        root.addView(row(bootButton))
         root.addView(scroller, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         return root
     }
 
-    private fun selectedPackages(): List<String> =
-        prefs.getStringSet(KEY_PACKAGES, emptySet()).orEmpty().sorted()
-
-    private fun refreshStatus() {
-        val count = selectedPackages().size
-        val running = NativeBridge.isRunning()
-        status.text = when {
-            running -> "Capturing $count app(s) • ${NativeBridge.connectionCount()} connection(s) seen"
-            count == 0 -> "No apps selected yet."
-            else -> "$count app(s) selected. Not capturing."
-        }
-        startButton.text = if (running) "Stop capture" else "Start capture"
+    private fun appendLog(event: CaptureEvent) {
+        val line = "${clock.format(Date(event.tsMs))}  ${event.line()}"
+        logLines.addLast(line)
+        while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
+        logView.text = logLines.joinToString("\n")
     }
 
-    private fun launchableApps(): List<Pair<String, String>> {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return packageManager.queryIntentActivities(intent, 0)
-            .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
-            .distinctBy { it.first }
-            .sortedBy { it.second.lowercase(Locale.US) }
+    private fun refreshStatus() {
+        val selected = Prefs.loadSelection(this).size
+        val running = CaptureState.running
+        val error = CaptureState.lastError ?: Prefs.lastError(this)
+        status.text = when {
+            running -> "Capturing $selected app(s) • ${CaptureState.eventCount} events • " +
+                "${CaptureState.ratePerSec}/s"
+            error != null -> "$selected app(s) selected. Stopped: $error"
+            !rootReady -> environmentError ?: "Checking root and iptables…"
+            selected == 0 -> "Root ready. No apps selected yet."
+            else -> "Root ready. $selected app(s) selected. Not capturing."
+        }
+        startButton.text = if (running) "Stop capture" else "Start capture"
+        dnsButton.text = if (Prefs.dnsCaptureEnabled(this)) "DNS: on" else "DNS: off"
+        bootButton.text = if (Prefs.autoStartOnBoot(this)) "Boot: on" else "Boot: off"
+    }
+
+    /** Verify root and iptables off the main thread; block on failure. */
+    private fun ensureEnvironment() {
+        if (environmentChecked) return
+        environmentChecked = true
+        environmentError = null
+        refreshStatus()
+        Thread {
+            val root = RootShell.isRoot()
+            val iptables = root && RootShell.hasIptables()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (root && iptables) {
+                    rootReady = true
+                    environmentError = null
+                    rootDialog?.dismiss()
+                    rootDialog = null
+                    refreshStatus()
+                } else {
+                    rootReady = false
+                    environmentChecked = false
+                    environmentError = if (root) "iptables was not found." else "Root access required."
+                    refreshStatus()
+                    val message = if (root) {
+                        "iptables was not found in PATH. Root mode needs iptables."
+                    } else {
+                        "tunlens root mode needs su (root). Grant root access, then retry."
+                    }
+                    showBlockingDialog(message)
+                }
+            }
+        }.start()
+    }
+
+    private fun showBlockingDialog(message: String) {
+        if (isFinishing || isDestroyed) return
+        rootDialog?.dismiss()
+        rootDialog = AlertDialog.Builder(this)
+            .setTitle("Root required")
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton("Retry") { _, _ ->
+                environmentChecked = false
+                rootReady = false
+                ensureEnvironment()
+            }
+            .setNegativeButton("Quit") { _, _ -> finish() }
+            .show()
+    }
+
+    private data class AppEntry(val packageName: String, val label: String, val uid: Int)
+
+    private fun installedApps(): List<AppEntry> {
+        val pm = packageManager
+        val packages = runCatching { pm.getInstalledPackages(0) }.getOrDefault(emptyList())
+        return packages.mapNotNull { pkg ->
+            val name = pkg.packageName
+            if (name == packageName) return@mapNotNull null
+            val uid = runCatching { pm.getPackageUid(name, 0) }.getOrNull()
+                ?: pkg.applicationInfo?.uid
+                ?: return@mapNotNull null
+            val label = runCatching { pkg.applicationInfo?.loadLabel(pm)?.toString() }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: name
+            AppEntry(name, label, uid)
+        }.distinctBy { it.packageName }.sortedBy { it.label.lowercase(Locale.US) }
     }
 
     private fun pickApps() {
-        val apps = launchableApps()
+        val apps = installedApps()
         if (apps.isEmpty()) {
-            toast("No launchable apps found")
+            toast("No installed packages visible")
             return
         }
-        val labels = apps.map { "${it.second}\n${it.first}" }.toTypedArray()
-        val chosen = selectedPackages().toMutableSet()
-        val checked = apps.map { it.first in chosen }.toBooleanArray()
+        val selected = Prefs.loadSelection(this).map { it.packageName }.toSet()
+        val chosen = apps
+            .filter { it.packageName in selected }
+            .associate { it.packageName to SelectedApp(it.packageName, it.uid) }
+            .toMutableMap()
+        val labels = Array<CharSequence>(apps.size) { index ->
+            val app = apps[index]
+            "${app.label}\n${app.packageName} · uid ${app.uid}"
+        }
+        val checked = apps.map { it.packageName in chosen }.toBooleanArray()
 
         AlertDialog.Builder(this)
-            .setTitle("Apps to observe")
+            .setTitle("Apps to observe (iptables uid owner)")
             .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                if (isChecked) chosen.add(apps[which].first) else chosen.remove(apps[which].first)
+                val app = apps[which]
+                if (isChecked) {
+                    chosen[app.packageName] = SelectedApp(app.packageName, app.uid)
+                } else {
+                    chosen.remove(app.packageName)
+                }
             }
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save") { _, _ ->
-                prefs.edit().putStringSet(KEY_PACKAGES, chosen).apply()
+                Prefs.saveSelection(this, chosen.values.toList())
                 refreshStatus()
+                if (CaptureState.running) toast("Restart capture to apply the new app list")
             }
             .show()
     }
 
     private fun toggleCapture() {
-        if (NativeBridge.isRunning()) {
+        if (CaptureState.running) {
             startService(
-                Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP)
+                Intent(this, CaptureForegroundService::class.java)
+                    .setAction(CaptureForegroundService.ACTION_STOP)
             )
-            refreshStatus()
+            status.postDelayed({ refreshStatus() }, 400)
             return
         }
-
-        val packages = selectedPackages()
-        if (packages.isEmpty()) {
+        if (!rootReady) {
+            toast("Root access and iptables are required")
+            ensureEnvironment()
+            return
+        }
+        val selection = Prefs.loadSelection(this)
+        if (selection.isEmpty()) {
             toast("Choose at least one app first")
+            return
+        }
+        if (!CaptureRules.portFree(CaptureRules.DEFAULT_TCP_PORT)) {
+            toast("TCP port ${CaptureRules.DEFAULT_TCP_PORT} is already in use")
+            return
+        }
+        if (Prefs.dnsCaptureEnabled(this) &&
+            !CaptureRules.udpPortFree(CaptureRules.DEFAULT_DNS_PORT)
+        ) {
+            toast("UDP port ${CaptureRules.DEFAULT_DNS_PORT} is already in use")
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -193,55 +321,89 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
         }
 
-        // VpnService.prepare() is the consent prompt; null means already granted.
-        val consent = VpnService.prepare(this)
-        if (consent != null) {
-            startActivityForResult(consent, REQ_VPN)
-        } else {
-            beginCapture(packages)
-        }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_VPN) {
-            if (resultCode == RESULT_OK) {
-                beginCapture(selectedPackages())
-            } else {
-                toast("VPN consent declined")
-            }
-        }
-    }
-
-    private fun beginCapture(packages: List<String>) {
-        val intent = Intent(this, CaptureService::class.java)
-            .setAction(CaptureService.ACTION_START)
-            .putExtra(CaptureService.EXTRA_PACKAGES, packages.toTypedArray())
+        CaptureState.lastError = null
+        Prefs.setLastError(this, null)
+        val intent = Intent(this, CaptureForegroundService::class.java)
+            .setAction(CaptureForegroundService.ACTION_START)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
             startService(intent)
         }
-        postDelayedRefresh()
+        maybeRequestBatteryExemption()
+        OemAutostart.maybeOpenOnce(this)
+        status.postDelayed({ refreshStatus() }, 800)
+    }
+
+    private fun maybeRequestBatteryExemption() {
+        if (Prefs.batteryAsked(this)) return
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+        requestBatteryExemption(manual = false)
+    }
+
+    private fun requestBatteryExemption(manual: Boolean) {
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            toast("Already exempt from battery optimization")
+            return
+        }
+        if (!manual && Prefs.batteryAsked(this)) return
+        Prefs.markBatteryAsked(this)
+        val direct = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName"),
+        )
+        val launched = runCatching { startActivity(direct) }.isSuccess
+        if (!launched) {
+            runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                .onFailure { toast("Cannot open battery optimization settings") }
+        }
+    }
+
+    private fun toggleDns() {
+        val next = !Prefs.dnsCaptureEnabled(this)
+        Prefs.setDnsCaptureEnabled(this, next)
+        refreshStatus()
+        if (CaptureState.running) toast("Restart capture to apply the DNS setting")
+    }
+
+    private fun toggleBoot() {
+        val next = !Prefs.autoStartOnBoot(this)
+        Prefs.setAutoStartOnBoot(this, next)
+        refreshStatus()
+        toast(if (next) "Capture will auto-start on boot (root required)" else "Boot auto-start disabled")
     }
 
     private fun toggleOverlay() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-            startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName"),
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    )
                 )
-            )
+            }.onFailure { toast("Cannot open overlay permission settings") }
+            toast("Grant display-over-apps, then tap Overlay again")
             return
         }
-        startService(Intent(this, OverlayService::class.java))
-        toast("Overlay started; drag it anywhere")
+        if (OverlayService.isRunning) {
+            startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_HIDE))
+            toast("Overlay stopped")
+        } else {
+            val intent = Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_SHOW)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+            toast("Overlay started: drag the header, tap the badge to expand")
+        }
     }
 
-    private fun postDelayedRefresh() {
-        status.postDelayed({ refreshStatus() }, 400)
+    private fun openOemAutostart() {
+        if (!OemAutostart.open(this)) toast("No OEM autostart screen found")
     }
 
     private fun toast(message: String) {
@@ -249,9 +411,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val REQ_VPN = 1001
         private const val REQ_NOTIFICATIONS = 1002
-        private const val KEY_PACKAGES = "packages"
         private const val MAX_LOG_LINES = 400
     }
 }

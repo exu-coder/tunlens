@@ -1,7 +1,9 @@
 //! tunlens — a read-only traffic observer for apps you own.
 //!
-//! Pipeline: Android `VpnService` tun fd -> userspace TCP/IP (smoltcp) ->
-//! local SOCKS5 bridge -> per-flow dissection -> JSON events.
+//! Root mode (default): `iptables` REDIRECT -> transparent listener ->
+//! `SO_ORIGINAL_DST` -> direct dial -> per-flow dissection -> JSON events.
+//! Fallback/legacy paths: Android `VpnService` tun fd -> userspace TCP/IP
+//! (smoltcp), and a local SOCKS5 capture point for host/CLI use.
 //!
 //! Deliberate difference from the app this was reconstructed from: nothing here
 //! can rewrite or re-inject a packet. There is no `set_key`, no `edit_and_send`,
@@ -11,7 +13,9 @@ pub mod dissect;
 pub mod events;
 pub mod flow;
 pub mod jni_bridge;
+pub mod relay;
 pub mod socks5;
+pub mod transparent;
 pub mod tun;
 
 pub const ENGINE_NAME: &str = "tunlens";

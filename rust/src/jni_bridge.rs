@@ -5,10 +5,11 @@
 //! There is no `setKey`, no `editAndSend`, and no signature gate.
 
 use crate::events::{set_sink, FlowEvent, Sink};
-use crate::{socks5, tun};
+use crate::{socks5, transparent, tun};
 use jni::objects::{GlobalRef, JObject, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -16,12 +17,33 @@ use std::thread;
 static VM: OnceLock<JavaVM> = OnceLock::new();
 static LISTENER: Mutex<Option<GlobalRef>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static SHUTDOWN: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
 
-fn shutdown() -> Arc<AtomicBool> {
-    SHUTDOWN
-        .get_or_init(|| Arc::new(AtomicBool::new(false)))
-        .clone()
+fn shutdown_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
+    SHUTDOWN.get_or_init(|| Mutex::new(None))
+}
+
+/// Start a new session with a fresh cancellation flag. A stopped listener
+/// thread keeps observing its old (true) flag even if a new session starts
+/// immediately afterwards.
+fn install_shutdown() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = shutdown_slot().lock() {
+        *guard = Some(flag.clone());
+    }
+    flag
+}
+
+fn current_shutdown() -> Option<Arc<AtomicBool>> {
+    shutdown_slot().lock().ok().and_then(|guard| guard.clone())
+}
+
+fn signal_shutdown() {
+    if let Ok(mut guard) = shutdown_slot().lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 fn bool_to_jni(value: bool) -> jboolean {
@@ -107,8 +129,7 @@ pub extern "system" fn Java_dev_tunlens_NativeBridge_startSocks(
         return JNI_TRUE;
     }
     attach_sink(&mut env);
-    let flag = shutdown();
-    flag.store(false, Ordering::SeqCst);
+    let flag = install_shutdown();
     let listen = std::net::SocketAddr::from(([127, 0, 0, 1], port as u16));
     thread::spawn(move || {
         if let Err(err) = socks5::serve(listen, flag) {
@@ -120,7 +141,7 @@ pub extern "system" fn Java_dev_tunlens_NativeBridge_startSocks(
 
 #[no_mangle]
 pub extern "system" fn Java_dev_tunlens_NativeBridge_stopSocks(_env: JNIEnv<'_>, _class: JObject) {
-    shutdown().store(true, Ordering::SeqCst);
+    signal_shutdown();
     RUNNING.store(false, Ordering::SeqCst);
 }
 
@@ -132,8 +153,7 @@ pub extern "system" fn Java_dev_tunlens_NativeBridge_startTun(
 ) -> jboolean {
     attach_sink(&mut env);
     RUNNING.store(true, Ordering::SeqCst);
-    let flag = shutdown();
-    flag.store(false, Ordering::SeqCst);
+    let flag = install_shutdown();
     let config = tun::TunConfig::default();
     thread::spawn(move || {
         if let Err(err) = tun::run(fd, config, flag) {
@@ -145,8 +165,74 @@ pub extern "system" fn Java_dev_tunlens_NativeBridge_startTun(
 
 #[no_mangle]
 pub extern "system" fn Java_dev_tunlens_NativeBridge_stopTun(_env: JNIEnv<'_>, _class: JObject) {
-    shutdown().store(true, Ordering::SeqCst);
+    signal_shutdown();
     RUNNING.store(false, Ordering::SeqCst);
+}
+
+/// Root-mode transparent TCP listener. Binds synchronously so the caller learns
+/// about a port clash, then serves accepted connections on a background thread.
+#[no_mangle]
+pub extern "system" fn Java_dev_tunlens_NativeBridge_startTransparent(
+    mut env: JNIEnv<'_>,
+    _class: JObject,
+    port: jint,
+) -> jboolean {
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        eprintln!("[jni] cannot start transparent listener: another capture point is running");
+        return JNI_FALSE;
+    }
+    attach_sink(&mut env);
+    let flag = install_shutdown();
+    let listen = SocketAddr::from(([127, 0, 0, 1], port as u16));
+    let listener = match TcpListener::bind(listen) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("[jni] cannot bind transparent listener on {listen}: {err}");
+            RUNNING.store(false, Ordering::SeqCst);
+            return JNI_FALSE;
+        }
+    };
+    thread::spawn(move || {
+        if let Err(err) = transparent::serve_listener(listener, flag) {
+            eprintln!("[jni] transparent listener failed: {err}");
+        }
+    });
+    JNI_TRUE
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_tunlens_NativeBridge_stopTransparent(
+    _env: JNIEnv<'_>,
+    _class: JObject,
+) {
+    signal_shutdown();
+    RUNNING.store(false, Ordering::SeqCst);
+}
+
+/// Optional UDP:53 listener using IP_ORIGDSTADDR. Shares the transparent
+/// shutdown flag; call after `startTransparent`.
+#[no_mangle]
+pub extern "system" fn Java_dev_tunlens_NativeBridge_startTransparentDns(
+    mut env: JNIEnv<'_>,
+    _class: JObject,
+    port: jint,
+) -> jboolean {
+    attach_sink(&mut env);
+    let flag = current_shutdown().unwrap_or_else(install_shutdown);
+    let listen = SocketAddr::from(([127, 0, 0, 1], port as u16));
+    let socket = match UdpSocket::bind(listen) {
+        Ok(socket) => socket,
+        Err(err) => {
+            eprintln!("[jni] cannot bind transparent DNS listener on {listen}: {err}");
+            return JNI_FALSE;
+        }
+    };
+    thread::spawn(move || {
+        if let Err(err) = transparent::serve_dns_socket(socket, flag) {
+            eprintln!("[jni] transparent DNS listener failed: {err}");
+        }
+    });
+    JNI_TRUE
 }
 
 #[no_mangle]
@@ -162,5 +248,5 @@ pub extern "system" fn Java_dev_tunlens_NativeBridge_connectionCount(
     _env: JNIEnv<'_>,
     _class: JObject,
 ) -> jint {
-    socks5::connection_count() as jint
+    (socks5::connection_count() + transparent::connection_count()) as jint
 }

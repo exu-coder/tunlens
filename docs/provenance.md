@@ -31,13 +31,32 @@ test fixtures; nothing here contacts them.
 
 ## Reconstructed (this repo)
 
-* `VpnService` + `ParcelFileDescriptor` → userspace TCP/IP stack.
-* SYN handling: answer as the destination (smoltcp AnyIP + a route via the
-  interface's own address) rather than initiating a second connection.
-* Local capture point (SOCKS5) and per-flow dissection.
+* Root-mode direct interception replaces `VpnService`: per-app `iptables`
+  `owner --uid-owner` rules in the `nat` `OUTPUT` chain `REDIRECT` selected
+  apps' TCP traffic to a local transparent listener (`127.0.0.1:1081`). The
+  listener recovers the real destination with `getsockopt(SO_ORIGINAL_DST)`,
+  dials it directly, and relays bytes unchanged.
+* Optional UDP:53 capture uses a separate listener (`127.0.0.1:1053`) with
+  `IP_RECVORIGDSTADDR` / `IP_ORIGDSTADDR`; queries are relayed to the original
+  resolver and reported by name. IPv6 and non-DNS UDP are not captured.
+* The bidirectional relay (`relay.rs`) is shared by the SOCKS5 and transparent
+  listeners, and all capture points feed the same `Flow` dissector, so they
+  emit the same JSON event schema.
+* The Android app is a plain foreground `Service` (declared `specialUse`) with
+  a persistent notification, partial wake lock, battery-optimization request,
+  JobScheduler + alarm watchdog, opt-in boot receiver, OEM autostart shortcuts,
+  and root-side standby/deviceidle/renice hardening. Root commands are limited
+  to iptables and persistence tuning; no cross-app logs or app data are read.
+* Floating overlay UI (event list, live badge, rate-limited popup) and an
+  app-scoped, UID-based capture list.
+* The earlier `VpnService` -> `tun` fd -> smoltcp userspace TCP/IP path is kept
+  in the Rust engine (`tun.rs`, `startTun`/`stopTun` JNI) as a fallback and for
+  its existing tests, but the Android app no longer declares or uses a
+  `VpnService`.
+* SYN handling from the fallback path (answer as the destination via smoltcp
+  AnyIP + route) and the local SOCKS5 capture point remain available.
 * TLS ClientHello SNI/ALPN, TLS record labels, HTTP request/response, DNS
   question, JSON document detection.
-* Floating overlay UI and an app-scoped capture list.
 
 ## Not reconstructed, on purpose
 

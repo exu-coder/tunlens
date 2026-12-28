@@ -1,16 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- VpnService itself needs no INTERNET permission; the app does, because
-         the bridge dials destinations on the captured apps' behalf. -->
+    <!-- The app dials captured destinations itself, so it needs INTERNET.
+         Root mode no longer declares a VpnService. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Only requested for the floating overlay; denied means no overlay. -->
+    <!-- Floating overlay / popup: denied means no overlay, capture still works. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Exact watchdog alarm; falls back to inexact when the user denies it. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
-    <!-- Needed on API 30+ to enumerate launchable apps for the picker. -->
+    <!-- Needed on API 30+ to enumerate launchable apps for the UID picker. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -34,23 +39,43 @@
             </intent-filter>
         </activity>
 
-        <!-- The VPN service. BIND_VPN_SERVICE is what makes the system prompt
-             the user for consent before any traffic is captured. -->
+        <!-- Root-mode capture: plain foreground service, no VpnService consent. -->
         <service
-            android:name=".CaptureService"
+            android:name=".CaptureForegroundService"
             android:exported="false"
-            android:foregroundServiceType="specialUse"
-            android:permission="android.permission.BIND_VPN_SERVICE">
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Read-only traffic observation for apps the user owns" />
+                android:value="traffic inspection" />
         </service>
 
+        <!-- Floating event list + popup + live badge, also special-use FGS. -->
         <service
             android:name=".OverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="traffic inspection overlay" />
+        </service>
+
+        <!-- OEM task-killer watchdog: periodic job shipped by JobScheduler. -->
+        <service
+            android:name=".WatchdogJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <receiver
+            android:name=".WatchdogReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

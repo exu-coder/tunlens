@@ -52,12 +52,23 @@ data class CaptureEvent(
  */
 object CaptureBus {
 
+    private const val MAX_HISTORY = 200
+
     private val handlers = CopyOnWriteArrayList<(CaptureEvent) -> Unit>()
     private val main = Handler(Looper.getMainLooper())
+    private val history = ArrayDeque<CaptureEvent>()
+    private var total = 0L
     private val listener = object : NativeBridge.Listener {
         override fun onEvent(json: String) {
             val event = CaptureEvent.parse(json) ?: return
-            main.post { handlers.forEach { it(event) } }
+            main.post {
+                synchronized(history) {
+                    history.addLast(event)
+                    while (history.size > MAX_HISTORY) history.removeFirst()
+                    total += 1
+                }
+                handlers.forEach { it(event) }
+            }
         }
     }
 
@@ -72,4 +83,11 @@ object CaptureBus {
             NativeBridge.clearListener()
         }
     }
+
+    /** Last observed events, so an overlay opened later can render them. */
+    fun recent(limit: Int): List<CaptureEvent> = synchronized(history) {
+        history.takeLast(limit)
+    }
+
+    fun totalEvents(): Long = synchronized(history) { total }
 }
